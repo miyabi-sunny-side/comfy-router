@@ -1,0 +1,37 @@
+name: Release binary
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist
+          cp target/release/comfy-router dist/comfy-router
+          tar -C dist -czf comfy-router-linux-x86_64.tar.gz comfy-router
+          sha256sum comfy-router-linux-x86_64.tar.gz > comfy-router-linux-x86_64.tar.gz.sha256
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            comfy-router-linux-x86_64.tar.gz
+            comfy-router-linux-x86_64.tar.gz.sha256
+          generate_release_notes: true
