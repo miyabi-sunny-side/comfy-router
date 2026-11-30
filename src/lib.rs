@@ -54,6 +54,8 @@ pub fn app(state: Arc<RouterState>) -> Router {
         .route("/queue", get(handle_queue_all).post(handle_queue_post))
         .route("/interrupt", post(handle_interrupt))
         .route("/view", get(handle_view))
+        .route("/object_info", get(handle_object_info_all))
+        .route("/object_info/{node}", get(handle_object_info_node))
         .route("/system_stats", get(handle_system_stats))
         .route("/free", post(handle_free))
         .route(
@@ -196,6 +198,17 @@ async fn handle_free(
 
 async fn handle_raw_logs(State(state): State<Arc<RouterState>>) -> Response {
     state.raw_logs().await.into_response()
+}
+
+async fn handle_object_info_all(State(state): State<Arc<RouterState>>) -> Response {
+    state.object_info(None).await.into_response()
+}
+
+async fn handle_object_info_node(
+    State(state): State<Arc<RouterState>>,
+    UrlPath(node): UrlPath<String>,
+) -> Response {
+    state.object_info(Some(&node)).await.into_response()
 }
 
 #[cfg(test)]
@@ -373,6 +386,12 @@ mod tests {
                             StatusCode::NOT_FOUND.into_response()
                         }
                     }
+                }),
+            )
+            .route(
+                "/object_info/{node}",
+                get(|UrlPath(node): UrlPath<String>| async move {
+                    Json(json!({ node: { "input": { "required": {} } } }))
                 }),
             )
             .route(
@@ -603,6 +622,19 @@ default_backend: gpu0
             2,
             "2 backends reported"
         );
+
+        // Object info proxies to default backend (needed for RefMod / custom node discovery)
+        let (st, bytes) = call(
+            &router,
+            Request::builder()
+                .uri("/object_info/MiniMaxH3RefModsLoader")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "object_info ok");
+        let obj: Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(obj.get("MiniMaxH3RefModsLoader").is_some());
 
         h0.abort();
         h1.abort();

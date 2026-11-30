@@ -735,10 +735,23 @@ impl RouterState {
 
     /// Proxies `GET /internal/logs/raw` to the default backend.
     pub async fn raw_logs(&self) -> ProxyReply {
+        self.proxy_get_default("/internal/logs/raw").await
+    }
+
+    /// Proxies `GET /object_info` or `GET /object_info/{node}` to the default backend.
+    pub async fn object_info(&self, node: Option<&str>) -> ProxyReply {
+        let path = match node {
+            Some(name) if !name.is_empty() => format!("/object_info/{name}"),
+            _ => "/object_info".to_owned(),
+        };
+        self.proxy_get_default(&path).await
+    }
+
+    async fn proxy_get_default(&self, path: &str) -> ProxyReply {
         let slot = self.default_slot();
         match self
             .http
-            .get(format!("{}/internal/logs/raw", slot.config.url))
+            .get(format!("{}{path}", slot.config.url))
             .send()
             .await
         {
