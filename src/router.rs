@@ -747,6 +747,10 @@ impl RouterState {
         self.proxy_get_default(&path).await
     }
 
+    pub async fn refmods_library(&self) -> ProxyReply {
+        self.proxy_get_default("/refmods/library").await
+    }
+
     async fn proxy_get_default(&self, path: &str) -> ProxyReply {
         let slot = self.default_slot();
         match self

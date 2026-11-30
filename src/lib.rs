@@ -56,6 +56,7 @@ pub fn app(state: Arc<RouterState>) -> Router {
         .route("/view", get(handle_view))
         .route("/object_info", get(handle_object_info_all))
         .route("/object_info/{node}", get(handle_object_info_node))
+        .route("/refmods/library", get(handle_refmods_library))
         .route("/system_stats", get(handle_system_stats))
         .route("/free", post(handle_free))
         .route(
@@ -209,6 +210,10 @@ async fn handle_object_info_node(
     UrlPath(node): UrlPath<String>,
 ) -> Response {
     state.object_info(Some(&node)).await.into_response()
+}
+
+async fn handle_refmods_library(State(state): State<Arc<RouterState>>) -> Response {
+    state.refmods_library().await.into_response()
 }
 
 #[cfg(test)]
@@ -392,6 +397,12 @@ mod tests {
                 "/object_info/{node}",
                 get(|UrlPath(node): UrlPath<String>| async move {
                     Json(json!({ node: { "input": { "required": {} } } }))
+                }),
+            )
+            .route(
+                "/refmods/library",
+                get(|| async move {
+                    Json(json!([{ "name": "hero", "kind": "bundle", "tokens": 1024 }]))
                 }),
             )
             .route(
@@ -635,6 +646,18 @@ default_backend: gpu0
         assert_eq!(st, StatusCode::OK, "object_info ok");
         let obj: Value = serde_json::from_slice(&bytes).expect("json");
         assert!(obj.get("MiniMaxH3RefModsLoader").is_some());
+
+        let (st, bytes) = call(
+            &router,
+            Request::builder()
+                .uri("/refmods/library")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "refmods library ok");
+        let lib: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(lib[0]["name"], "hero", "refmods library proxied");
 
         h0.abort();
         h1.abort();
