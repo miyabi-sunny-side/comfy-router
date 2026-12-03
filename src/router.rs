@@ -27,6 +27,7 @@ const OWNER_CAPACITY: usize = 4096;
 const POLL_STEP: Duration = Duration::from_millis(250);
 const FREE_DEADLINE: Duration = Duration::from_secs(15);
 const FREE_RIPPLE_BYTES: u64 = 512 << 20;
+const RESIDUAL_VRAM_THRESHOLD_BYTES: u64 = 256 << 20;
 
 pub struct BackendSlot {
     pub config: BackendConfig,
@@ -375,7 +376,12 @@ impl RouterState {
 
     async fn free_sibling_backends(&self, group: &str, active_id: &str) {
         for other in self.slots_in_group(group) {
-            if other.config.id == active_id || !other.needs_free.load(Ordering::Acquire) {
+            if other.config.id == active_id {
+                continue;
+            }
+            if !other.needs_free.load(Ordering::Acquire)
+                && !self.backend_holds_residual_vram(&other).await
+            {
                 continue;
             }
             let _ = self
@@ -390,6 +396,23 @@ impl RouterState {
             self.free_backend_and_wait(&other).await;
             *other.last_signature.lock().await = None;
         }
+    }
+
+    async fn backend_holds_residual_vram(&self, slot: &BackendSlot) -> bool {
+        let Some(stats) = self
+            .fetch_json(&format!("{}/system_stats", slot.config.url))
+            .await
+        else {
+            return false;
+        };
+        let torch_vram: u64 = stats
+            .get("devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.get("torch_vram_total").and_then(Value::as_u64))
+            .sum();
+        torch_vram >= RESIDUAL_VRAM_THRESHOLD_BYTES
     }
 
     async fn wait_backend_idle(&self, slot: &BackendSlot, deadline: Instant) -> bool {
@@ -422,7 +445,10 @@ impl RouterState {
     async fn free_slots_for_lease(&self, group: &str, holder: &str, slots: &[Arc<BackendSlot>]) {
         for slot in slots {
             let has_sig = slot.last_signature.lock().await.is_some();
-            if slot.needs_free.load(Ordering::Acquire) || has_sig {
+            if slot.needs_free.load(Ordering::Acquire)
+                || has_sig
+                || self.backend_holds_residual_vram(slot).await
+            {
                 info!(
                     gpu_group = %group,
                     backend = %slot.config.id,

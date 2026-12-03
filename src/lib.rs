@@ -299,6 +299,7 @@ mod tests {
         uploads: AtomicUsize,
         frees: AtomicUsize,
         interrupts: AtomicUsize,
+        torch_vram_total: std::sync::atomic::AtomicU64,
         files: StdMutex<std::collections::HashMap<String, Vec<u8>>>,
     }
 
@@ -405,6 +406,7 @@ mod tests {
                         let m = m.clone();
                         async move {
                             m.frees.fetch_add(1, Ordering::SeqCst);
+                            m.torch_vram_total.store(0, Ordering::SeqCst);
                             StatusCode::OK
                         }
                     }
@@ -467,9 +469,10 @@ mod tests {
                     move || {
                         let m = m.clone();
                         async move {
+                            let torch_vram = m.torch_vram_total.load(Ordering::SeqCst);
                             Json(json!({
                                 "system": {"ram_free": 32_000_000_000_u64, "ram_total": 64_000_000_000_u64, "comfyui_version": "0.45.4"},
-                                "devices": [{"name": format!("cuda:0 {}", m.name), "vram_free": 12_000_000_000_u64, "vram_total": 16_000_000_000_u64}]
+                                "devices": [{"name": format!("cuda:0 {}", m.name), "vram_free": 12_000_000_000_u64, "vram_total": 16_000_000_000_u64, "torch_vram_total": torch_vram}]
                             }))
                         }
                     }
@@ -1118,5 +1121,30 @@ default_backend: gpu1a
         h_a.abort();
         h_b.abort();
         h_ext.abort();
+    }
+
+    #[tokio::test]
+    async fn lease_frees_backend_holding_residual_vram_after_router_restart() {
+        let (p0, _m0, h0) = spawn_mock("gpu0").await;
+        let (p1, m1, h1) = spawn_mock("gpu1").await;
+        // Simulate ComfyUI still holding 2 GiB of cached PyTorch VRAM from before router restart.
+        m1.torch_vram_total
+            .store(2 * 1024 * 1024 * 1024, Ordering::SeqCst);
+        let router = app(Arc::new(RouterState::new(two_gpu_config(p0, p1))));
+
+        let (st, _) = post_json(
+            &router,
+            "/api/lease",
+            &json!({"gpu_group": "rtx3060", "holder": "irodori-engine", "ttl_secs": 30}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "lease granted");
+        assert!(
+            m1.frees.load(Ordering::SeqCst) >= 1,
+            "residual VRAM freed even without prior routed prompt"
+        );
+
+        h0.abort();
+        h1.abort();
     }
 }
