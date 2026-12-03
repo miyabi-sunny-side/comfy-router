@@ -1,20 +1,25 @@
 //! Stateful multi-backend `ComfyUI` proxy, model-swap manager, and post-job releaser.
 use crate::{
     config::{BackendConfig, Config},
+    lease::{
+        ALL_GROUP, LeaseInfo, LeaseRequest, LeaseTable, RawLeaseRequest, RawRenewRequest,
+        validate_ttl,
+    },
     route,
 };
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
+    collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -25,9 +30,9 @@ const FREE_RIPPLE_BYTES: u64 = 512 << 20;
 
 pub struct BackendSlot {
     pub config: BackendConfig,
-    submit_lock: Mutex<()>,
     last_signature: Mutex<Option<Vec<String>>>,
     latest_prompt: Mutex<Option<String>>,
+    needs_free: AtomicBool,
     dispatched: AtomicU64,
 }
 
@@ -35,12 +40,22 @@ impl BackendSlot {
     fn new(config: BackendConfig) -> Self {
         Self {
             config,
-            submit_lock: Mutex::new(()),
             last_signature: Mutex::new(None),
             latest_prompt: Mutex::new(None),
+            needs_free: AtomicBool::new(false),
             dispatched: AtomicU64::new(0),
         }
     }
+}
+
+enum GroupGuard<'a> {
+    Single {
+        _all_read: RwLockReadGuard<'a, ()>,
+        _group: OwnedMutexGuard<()>,
+    },
+    All {
+        _all_write: RwLockWriteGuard<'a, ()>,
+    },
 }
 
 struct OwnerIndex {
@@ -77,6 +92,10 @@ pub struct RouterState {
     pub backends: Vec<Arc<BackendSlot>>,
     http: reqwest::Client,
     owners: RwLock<OwnerIndex>,
+    all_gate: RwLock<()>,
+    group_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    leases: Mutex<LeaseTable>,
+    lease_notify: Notify,
 }
 
 #[derive(Debug, Clone)]
@@ -93,12 +112,14 @@ pub struct RouterStatus {
     pub default_backend: String,
     pub ram_available_gb: Option<f64>,
     pub backends: Vec<BackendStatus>,
+    pub leases: Vec<LeaseInfo>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct BackendStatus {
     pub id: String,
     pub url: String,
+    pub gpu_group: String,
     pub reachable: bool,
     pub running: usize,
     pub pending: usize,
@@ -132,6 +153,43 @@ impl RouterState {
             backends,
             http,
             owners: RwLock::new(OwnerIndex::new()),
+            all_gate: RwLock::new(()),
+            group_locks: Mutex::new(HashMap::new()),
+            leases: Mutex::new(LeaseTable::default()),
+            lease_notify: Notify::new(),
+        }
+    }
+
+    async fn lock_group(&self, group: &str) -> GroupGuard<'_> {
+        if group == ALL_GROUP {
+            GroupGuard::All {
+                _all_write: self.all_gate.write().await,
+            }
+        } else {
+            let all_read = self.all_gate.read().await;
+            let lock = {
+                let mut map = self.group_locks.lock().await;
+                map.entry(group.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                    .clone()
+            };
+            let group_guard = lock.lock_owned().await;
+            GroupGuard::Single {
+                _all_read: all_read,
+                _group: group_guard,
+            }
+        }
+    }
+
+    fn slots_in_group(&self, group: &str) -> Vec<Arc<BackendSlot>> {
+        if group == ALL_GROUP {
+            self.backends.clone()
+        } else {
+            self.backends
+                .iter()
+                .filter(|b| b.config.effective_gpu_group() == group)
+                .cloned()
+                .collect()
         }
     }
 
@@ -190,7 +248,18 @@ impl RouterState {
             "routing prompt"
         );
 
-        let guard = slot.submit_lock.lock().await;
+        let group = slot.config.effective_gpu_group().to_owned();
+        let lease_deadline =
+            Instant::now() + Duration::from_secs(self.config.ram_wait_seconds.max(1));
+        let Some(guard) = self.acquire_group_for_prompt(&group, lease_deadline).await else {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("gpu_group {group:?} is busy with an active lease"),
+            );
+        };
+
+        self.free_pending_external(&group, None).await;
+        self.free_sibling_backends(&group, &slot.config.id).await;
         self.wait_for_ram_if_needed(&slot).await;
         if slot.config.manage_models {
             self.maybe_swap_model(&slot, &signature).await;
@@ -230,6 +299,7 @@ impl RouterState {
                 self.record_owner(&final_id, &slot.config.id).await;
             }
             slot.dispatched.fetch_add(1, Ordering::Relaxed);
+            slot.needs_free.store(true, Ordering::Release);
             *slot.last_signature.lock().await = Some(signature);
             *slot.latest_prompt.lock().await = Some(final_id.clone());
             drop(guard);
@@ -248,6 +318,262 @@ impl RouterState {
             content_type,
             body,
         }
+    }
+
+    async fn acquire_group_for_prompt<'a>(
+        &'a self,
+        group: &str,
+        deadline: Instant,
+    ) -> Option<GroupGuard<'a>> {
+        loop {
+            let guard = self.lock_group(group).await;
+            let notified = self.lease_notify.notified();
+            tokio::pin!(notified);
+            let wait_until = {
+                let mut table = self.leases.lock().await;
+                let now = Instant::now();
+                table.purge_expired(now);
+                if table.conflicts_with(group, now) {
+                    notified.as_mut().enable();
+                    table.earliest_conflict_expiry(group, now)
+                } else {
+                    None
+                }
+            };
+            let Some(exp) = wait_until else {
+                return Some(guard);
+            };
+            drop(guard);
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let sleep_for = exp.min(deadline).saturating_duration_since(now);
+            let _ = tokio::time::timeout(sleep_for, notified).await;
+        }
+    }
+
+    async fn free_pending_external(&self, group: &str, exclude_url: Option<&str>) {
+        let urls = self
+            .leases
+            .lock()
+            .await
+            .take_pending_free_urls(group, exclude_url);
+        for url in urls {
+            info!(gpu_group = %group, free_url = %url, "releasing previous external lease holder");
+            if let Err(err) = self
+                .http
+                .post(&url)
+                .json(&json!({"unload_models": true, "free_memory": true}))
+                .send()
+                .await
+            {
+                warn!(gpu_group = %group, free_url = %url, error = %err, "external free_url request failed");
+            }
+        }
+    }
+
+    async fn free_sibling_backends(&self, group: &str, active_id: &str) {
+        for other in self.slots_in_group(group) {
+            if other.config.id == active_id || !other.needs_free.load(Ordering::Acquire) {
+                continue;
+            }
+            let _ = self
+                .wait_backend_idle(&other, Instant::now() + Duration::from_mins(1))
+                .await;
+            info!(
+                gpu_group = %group,
+                previous_backend = %other.config.id,
+                next_backend = %active_id,
+                "switching backend within gpu_group; freeing previous backend"
+            );
+            self.free_backend_and_wait(&other).await;
+            *other.last_signature.lock().await = None;
+        }
+    }
+
+    async fn wait_backend_idle(&self, slot: &BackendSlot, deadline: Instant) -> bool {
+        while Instant::now() < deadline {
+            let Some(queue) = self.fetch_json(&format!("{}/queue", slot.config.url)).await else {
+                return true;
+            };
+            if route::queue_len(&queue) == 0 {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(POLL_STEP.min(remaining)).await;
+        }
+        self.fetch_json(&format!("{}/queue", slot.config.url))
+            .await
+            .is_none_or(|queue| route::queue_len(&queue) == 0)
+    }
+
+    async fn first_busy_backend(&self, slots: &[Arc<BackendSlot>]) -> Option<String> {
+        for slot in slots {
+            if let Some(queue) = self.fetch_json(&format!("{}/queue", slot.config.url)).await
+                && route::queue_len(&queue) > 0
+            {
+                return Some(slot.config.id.clone());
+            }
+        }
+        None
+    }
+
+    async fn free_slots_for_lease(&self, group: &str, holder: &str, slots: &[Arc<BackendSlot>]) {
+        for slot in slots {
+            let has_sig = slot.last_signature.lock().await.is_some();
+            if slot.needs_free.load(Ordering::Acquire) || has_sig {
+                info!(
+                    gpu_group = %group,
+                    backend = %slot.config.id,
+                    holder = %holder,
+                    "freeing ComfyUI backend before granting external lease"
+                );
+                self.free_backend_and_wait(slot).await;
+                *slot.last_signature.lock().await = None;
+            }
+        }
+    }
+
+    /// Acquires an exclusive GPU group lease for an external inference process.
+    pub async fn acquire_lease(&self, raw: RawLeaseRequest) -> ProxyReply {
+        let req = match LeaseRequest::validate(raw) {
+            Ok(req) => req,
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
+        };
+        let deadline = Instant::now() + req.wait;
+        let need_ram_gb = self
+            .config
+            .group_min_free_ram_gb(&req.gpu_group)
+            .max(req.min_free_ram_gb);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let need_ram_bytes = (need_ram_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+
+        loop {
+            let guard = self.lock_group(&req.gpu_group).await;
+            let notified = self.lease_notify.notified();
+            tokio::pin!(notified);
+            let conflict_expiry = {
+                let mut table = self.leases.lock().await;
+                let now = Instant::now();
+                table.purge_expired(now);
+                if table.conflicts_with(&req.gpu_group, now) {
+                    notified.as_mut().enable();
+                    table.earliest_conflict_expiry(&req.gpu_group, now)
+                } else {
+                    None
+                }
+            };
+            if let Some(exp) = conflict_expiry {
+                drop(guard);
+                let now = Instant::now();
+                if now >= deadline {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        &format!("gpu_group {:?} is currently leased", req.gpu_group),
+                    );
+                }
+                let sleep_for = exp.min(deadline).saturating_duration_since(now);
+                let _ = tokio::time::timeout(sleep_for, notified).await;
+                continue;
+            }
+
+            let group_slots = self.slots_in_group(&req.gpu_group);
+            if let Some(id) = self.first_busy_backend(&group_slots).await {
+                drop(guard);
+                let now = Instant::now();
+                if now >= deadline {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        &format!("backend {id:?} in gpu_group {:?} is busy", req.gpu_group),
+                    );
+                }
+                tokio::time::sleep(POLL_STEP.min(deadline.saturating_duration_since(now))).await;
+                continue;
+            }
+
+            self.free_slots_for_lease(&req.gpu_group, &req.holder, &group_slots)
+                .await;
+            self.free_pending_external(&req.gpu_group, req.free_url.as_deref())
+                .await;
+
+            if need_ram_bytes > 0
+                && let Some(avail) = host_ram_available_bytes()
+                && avail < need_ram_bytes
+            {
+                drop(guard);
+                let now = Instant::now();
+                if now >= deadline {
+                    return json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &format!(
+                            "insufficient host RAM for gpu_group {:?} (need {need_ram_gb:.1} GiB)",
+                            req.gpu_group
+                        ),
+                    );
+                }
+                tokio::time::sleep(
+                    Duration::from_millis(500).min(deadline.saturating_duration_since(now)),
+                )
+                .await;
+                continue;
+            }
+
+            let id = Uuid::new_v4().to_string();
+            let inserted = self.leases.lock().await.insert(id, &req, Instant::now());
+            drop(guard);
+            return match inserted {
+                Ok(info) => {
+                    info!(
+                        lease_id = %info.id,
+                        gpu_group = %info.gpu_group,
+                        holder = %info.holder,
+                        ttl_secs = info.ttl_secs,
+                        "granted GPU group lease"
+                    );
+                    json_ok(&json!(info))
+                }
+                Err(msg) => json_error(StatusCode::CONFLICT, &msg),
+            };
+        }
+    }
+
+    /// Extends an active GPU group lease TTL.
+    pub async fn renew_lease(&self, id: &str, raw: RawRenewRequest) -> ProxyReply {
+        let ttl = match validate_ttl(raw.ttl_secs) {
+            Ok(ttl) => ttl,
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
+        };
+        let renewed = self.leases.lock().await.renew(id, ttl, Instant::now());
+        match renewed {
+            Some(info) => json_ok(&json!(info)),
+            None => json_error(StatusCode::NOT_FOUND, "lease not found or expired"),
+        }
+    }
+
+    /// Releases an active GPU group lease and wakes any waiting callers.
+    pub async fn release_lease(&self, id: &str, freed: bool) -> ProxyReply {
+        let released = self.leases.lock().await.release(id, freed, Instant::now());
+        match released {
+            Some(info) => {
+                self.lease_notify.notify_waiters();
+                info!(
+                    lease_id = %info.id,
+                    gpu_group = %info.gpu_group,
+                    holder = %info.holder,
+                    freed,
+                    "released GPU group lease"
+                );
+                json_ok(&json!({"released": true, "lease": info}))
+            }
+            None => json_error(StatusCode::NOT_FOUND, "lease not found or already released"),
+        }
+    }
+
+    /// Lists all active GPU group leases.
+    pub async fn list_leases(&self) -> ProxyReply {
+        let leases = self.leases.lock().await.active_leases(Instant::now());
+        json_ok(&json!({"leases": leases}))
     }
 
     async fn wait_for_ram_if_needed(&self, slot: &BackendSlot) {
@@ -288,16 +614,9 @@ impl RouterState {
         }
 
         // Wait until this backend's queue drains before freeing its loaded models.
-        let drain_deadline = Instant::now() + Duration::from_mins(1);
-        while Instant::now() < drain_deadline {
-            let Some(queue) = self.fetch_json(&format!("{}/queue", slot.config.url)).await else {
-                break;
-            };
-            if route::queue_len(&queue) == 0 {
-                break;
-            }
-            tokio::time::sleep(POLL_STEP).await;
-        }
+        let _ = self
+            .wait_backend_idle(slot, Instant::now() + Duration::from_mins(1))
+            .await;
 
         info!(backend = %slot.config.id, "swapping model; requesting backend /free");
         self.free_backend_and_wait(slot).await;
@@ -316,8 +635,11 @@ impl RouterState {
             }
         }
 
-        let _guard = slot.submit_lock.lock().await;
+        let _guard = self.lock_group(slot.config.effective_gpu_group()).await;
         if slot.latest_prompt.lock().await.as_deref() != Some(prompt_id.as_str()) {
+            return;
+        }
+        if !slot.needs_free.load(Ordering::Acquire) {
             return;
         }
         if let Some(queue) = self.fetch_json(&format!("{}/queue", slot.config.url)).await
@@ -378,12 +700,17 @@ impl RouterState {
 
     async fn send_free(&self, slot: &BackendSlot) -> bool {
         let url = format!("{}/free", slot.config.url);
-        self.http
+        let ok = self
+            .http
             .post(&url)
             .json(&json!({"unload_models": true, "free_memory": true}))
             .send()
             .await
-            .is_ok_and(|r| r.status().is_success())
+            .is_ok_and(|r| r.status().is_success());
+        if ok {
+            slot.needs_free.store(false, Ordering::Release);
+        }
+        ok
     }
 
     /// Replicates an upload (`POST /upload/image` or `/upload/mask`) to all backends with
@@ -718,6 +1045,7 @@ impl RouterState {
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
+                slot.needs_free.store(false, Ordering::Release);
                 *slot.last_signature.lock().await = None;
                 any_ok = true;
             }
@@ -815,6 +1143,7 @@ impl RouterState {
             backends.push(BackendStatus {
                 id: slot.config.id.clone(),
                 url: slot.config.url.clone(),
+                gpu_group: slot.config.effective_gpu_group().to_owned(),
                 reachable,
                 running,
                 pending,
@@ -827,12 +1156,14 @@ impl RouterState {
         }
         #[allow(clippy::cast_precision_loss)]
         let ram_available_gb = host_ram_available_bytes().map(|b| bytes_to_gb(b as f64));
+        let leases = self.leases.lock().await.active_leases(Instant::now());
         RouterStatus {
             status: "ok",
             version: env!("CARGO_PKG_VERSION"),
             default_backend: self.config.default_backend.clone(),
             ram_available_gb,
             backends,
+            leases,
         }
     }
 

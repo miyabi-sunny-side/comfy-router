@@ -30,16 +30,46 @@ impl Config {
         self.backend(&self.default_backend)
             .expect("validated config always contains default_backend")
     }
+    /// Returns all backends belonging to `group`, or all backends when `group == "all"`.
+    #[must_use]
+    pub fn backends_in_group(&self, group: &str) -> Vec<&BackendConfig> {
+        if group == crate::lease::ALL_GROUP {
+            self.backends.iter().collect()
+        } else {
+            self.backends
+                .iter()
+                .filter(|b| b.effective_gpu_group() == group)
+                .collect()
+        }
+    }
+
+    /// Returns the largest `min_free_ram_gb` required among backends in `group`.
+    #[must_use]
+    pub fn group_min_free_ram_gb(&self, group: &str) -> f64 {
+        self.backends_in_group(group)
+            .into_iter()
+            .map(|b| b.min_free_ram_gb)
+            .fold(0.0_f64, f64::max)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendConfig {
     pub id: String,
     pub url: String,
+    pub gpu_group: Option<String>,
     pub manage_models: bool,
     pub free_after_job: bool,
     pub receive_uploads: bool,
     pub min_free_ram_gb: f64,
+}
+
+impl BackendConfig {
+    /// Returns the configured `gpu_group`, falling back to the backend's own `id`.
+    #[must_use]
+    pub fn effective_gpu_group(&self) -> &str {
+        self.gpu_group.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +96,8 @@ struct RawConfig {
 struct RawBackend {
     id: String,
     url: String,
+    #[serde(default)]
+    gpu_group: Option<String>,
     #[serde(default = "default_true")]
     manage_models: bool,
     #[serde(default)]
@@ -91,7 +123,7 @@ const fn default_true() -> bool {
     true
 }
 
-fn validate_id(id: &str, what: &str) -> Result<(), String> {
+pub(crate) fn validate_id(id: &str, what: &str) -> Result<(), String> {
     let mut chars = id.chars();
     let ok = chars
         .next()
@@ -106,7 +138,7 @@ fn validate_id(id: &str, what: &str) -> Result<(), String> {
     }
 }
 
-fn validate_http_url(url: &str, what: &str) -> Result<String, String> {
+pub(crate) fn validate_http_url(url: &str, what: &str) -> Result<String, String> {
     let trimmed = url.trim_end_matches('/');
     let rest = trimmed
         .strip_prefix("http://")
@@ -137,6 +169,12 @@ pub fn parse(yaml: &str) -> Result<Config, String> {
             return Err(format!("backend {:?} is listed twice", rb.id));
         }
         let url = validate_http_url(&rb.url, &format!("{ctx}.url"))?;
+        if let Some(group) = rb.gpu_group.as_deref() {
+            validate_id(group, &format!("{ctx}.gpu_group"))?;
+            if group == crate::lease::ALL_GROUP {
+                return Err(format!("{ctx}.gpu_group {group:?} is reserved"));
+            }
+        }
         if !rb.min_free_ram_gb.is_finite() || rb.min_free_ram_gb < 0.0 {
             return Err(format!(
                 "{ctx}.min_free_ram_gb must be a non-negative number"
@@ -145,6 +183,7 @@ pub fn parse(yaml: &str) -> Result<Config, String> {
         backends.push(BackendConfig {
             id: rb.id,
             url,
+            gpu_group: rb.gpu_group,
             manage_models: rb.manage_models,
             free_after_job: rb.free_after_job,
             receive_uploads: rb.receive_uploads,
@@ -256,6 +295,56 @@ default_backend: gpu0
     }
 
     #[test]
+    fn parses_gpu_groups_and_computes_group_ram_requirement() {
+        let cfg = parse(
+            r"
+backends:
+  - id: gpu0
+    url: http://127.0.0.1:8188
+  - id: gpu1
+    url: http://127.0.0.1:8189
+    gpu_group: rtx3060
+    min_free_ram_gb: 4
+  - id: gpu1_alt
+    url: http://127.0.0.1:8190
+    gpu_group: rtx3060
+    min_free_ram_gb: 6
+default_backend: gpu0
+",
+        )
+        .expect("valid gpu_group config");
+        assert_eq!(
+            cfg.backends[0].effective_gpu_group(),
+            "gpu0",
+            "absent gpu_group falls back to backend id"
+        );
+        assert_eq!(
+            cfg.backends[1].effective_gpu_group(),
+            "rtx3060",
+            "explicit gpu_group preserved"
+        );
+        let rtx3060: Vec<&str> = cfg
+            .backends_in_group("rtx3060")
+            .into_iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        assert_eq!(rtx3060, vec!["gpu1", "gpu1_alt"], "group members listed");
+        assert_eq!(
+            cfg.backends_in_group("all").len(),
+            3,
+            "all group returns every backend"
+        );
+        assert!(
+            (cfg.group_min_free_ram_gb("rtx3060") - 6.0).abs() < f64::EPSILON,
+            "group RAM requirement takes the max in group"
+        );
+        assert!(
+            (cfg.group_min_free_ram_gb("all") - 6.0).abs() < f64::EPSILON,
+            "all group RAM requirement takes the global max"
+        );
+    }
+
+    #[test]
     fn rejects_invalid_configs() {
         for (yaml, needle) in [
             ("backends: []\ndefault_backend: gpu0", "at least one"),
@@ -286,6 +375,14 @@ default_backend: gpu0
             (
                 "backends: [{id: a, url: 'http://x:1', min_free_ram_gb: -1}]\ndefault_backend: a",
                 "non-negative",
+            ),
+            (
+                "backends: [{id: a, url: 'http://x:1', gpu_group: 'BAD GROUP'}]\ndefault_backend: a",
+                "gpu_group",
+            ),
+            (
+                "backends: [{id: a, url: 'http://x:1', gpu_group: all}]\ndefault_backend: a",
+                "reserved",
             ),
         ] {
             let err = parse(yaml).expect_err(yaml);

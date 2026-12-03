@@ -1,15 +1,19 @@
 pub mod config;
+pub mod lease;
 pub mod route;
 pub mod router;
 
-use crate::router::{ProxyReply, RouterState};
+use crate::{
+    lease::{RawLeaseRequest, RawRenewRequest},
+    router::{ProxyReply, RouterState},
+};
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path as UrlPath, Query, State},
     http::{HeaderMap, Uri, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +36,12 @@ struct HistoryQuery {
 #[derive(Deserialize)]
 struct FreeQuery {
     backend: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseQuery {
+    #[serde(default)]
+    freed: bool,
 }
 
 impl IntoResponse for ProxyReply {
@@ -72,6 +82,10 @@ pub fn app(state: Arc<RouterState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/health", get(api_health))
         .route("/api/router/status", get(api_router_status))
+        .route("/api/lease", post(handle_acquire_lease))
+        .route("/api/lease/{id}", delete(handle_release_lease))
+        .route("/api/lease/{id}/renew", post(handle_renew_lease))
+        .route("/api/leases", get(handle_list_leases))
         .route("/internal/logs/raw", get(handle_raw_logs))
         .merge(comfy_routes.clone())
         .nest("/api", comfy_routes)
@@ -92,6 +106,47 @@ async fn api_health() -> Json<HealthResponse> {
 
 async fn api_router_status(State(state): State<Arc<RouterState>>) -> Response {
     Json(state.router_status().await).into_response()
+}
+
+async fn handle_acquire_lease(
+    State(state): State<Arc<RouterState>>,
+    Json(payload): Json<RawLeaseRequest>,
+) -> Response {
+    state.acquire_lease(payload).await.into_response()
+}
+
+async fn handle_renew_lease(
+    State(state): State<Arc<RouterState>>,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Response {
+    let payload = if body.is_empty() {
+        RawRenewRequest { ttl_secs: None }
+    } else {
+        match serde_json::from_slice::<RawRenewRequest>(&body) {
+            Ok(req) => req,
+            Err(err) => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": {"message": err.to_string()}})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    state.renew_lease(&id, payload).await.into_response()
+}
+
+async fn handle_release_lease(
+    State(state): State<Arc<RouterState>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<ReleaseQuery>,
+) -> Response {
+    state.release_lease(&id, query.freed).await.into_response()
+}
+
+async fn handle_list_leases(State(state): State<Arc<RouterState>>) -> Response {
+    state.list_leases().await.into_response()
 }
 
 async fn handle_prompt(
@@ -740,5 +795,328 @@ default_backend: gpu0
         assert_eq!(st0, StatusCode::OK, "gpu0 also completed");
         h0.abort();
         h1.abort();
+    }
+
+    async fn spawn_external_free_mock() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let frees = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&frees);
+        let router = Router::new().route(
+            "/unload",
+            rpost(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"ok": true}))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (port, frees, handle)
+    }
+
+    async fn post_json(router: &Router, uri: &str, body: &Value) -> (StatusCode, Vec<u8>) {
+        call(
+            router,
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("req"),
+        )
+        .await
+    }
+
+    fn two_gpu_config(p0: u16, p1: u16) -> config::Config {
+        config::parse(&format!(
+            r"
+backends:
+  - id: gpu0
+    url: http://127.0.0.1:{p0}
+    gpu_group: rtx5060ti
+    manage_models: false
+  - id: gpu1
+    url: http://127.0.0.1:{p1}
+    gpu_group: rtx3060
+    manage_models: false
+    free_after_job: false
+routes:
+  - name: sr-2x
+    class_types: [UpscaleModelLoader]
+    backend: gpu1
+default_backend: gpu0
+"
+        ))
+        .expect("config")
+    }
+
+    async fn delete_req(router: &Router, uri: &str) -> (StatusCode, Vec<u8>) {
+        call(
+            router,
+            Request::builder()
+                .method("DELETE")
+                .uri(uri)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn lease_coordinates_gpu_group_frees_comfy_and_calls_external_free_url() {
+        let (p0, _m0, h0) = spawn_mock("gpu0").await;
+        let (p1, m1, h1) = spawn_mock("gpu1").await;
+        let (p_ext, ext_frees, h_ext) = spawn_external_free_mock().await;
+        let router = app(Arc::new(RouterState::new(two_gpu_config(p0, p1))));
+        let ext_url = format!("http://127.0.0.1:{p_ext}/unload");
+        let sr_prompt = |id: &str| json!({"prompt_id": id, "prompt": {"1": {"class_type": "UpscaleModelLoader", "inputs": {}}}});
+
+        // Run one prompt on gpu1 so ComfyUI holds a model there.
+        let (st, _) = post_json(&router, "/prompt", &sr_prompt("sr-1")).await;
+        assert_eq!(st, StatusCode::OK, "initial gpu1 prompt ok");
+        assert_eq!(m1.frees.load(Ordering::SeqCst), 0, "not freed yet");
+
+        // External engine leases rtx3060 -> router must free gpu1 first.
+        let (st, bytes) = post_json(
+            &router,
+            "/api/lease",
+            &json!({"gpu_group": "rtx3060", "holder": "irodori-engine", "ttl_secs": 30, "wait_secs": 5, "free_url": ext_url}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "lease granted");
+        let lease_id = serde_json::from_slice::<Value>(&bytes).expect("lease json")["id"]
+            .as_str()
+            .expect("lease id")
+            .to_owned();
+        assert!(
+            m1.frees.load(Ordering::SeqCst) >= 1,
+            "gpu1 freed before granting lease"
+        );
+
+        // Non-blocking conflict on same group returns 409; renew extends TTL.
+        let (st, _) = post_json(
+            &router,
+            "/api/lease",
+            &json!({"gpu_group": "rtx3060", "holder": "other", "wait_secs": 0}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "duplicate lease rejected");
+        let (st, bytes) = post_json(
+            &router,
+            &format!("/api/lease/{lease_id}/renew"),
+            &json!({"ttl_secs": 45}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "renew ok");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).expect("renew json")["ttl_secs"],
+            45,
+            "renewed ttl"
+        );
+
+        // Prompt on gpu0 (rtx5060ti) is NOT blocked by rtx3060 lease.
+        let t0 = Instant::now();
+        let (st, _) = post_json(
+            &router,
+            "/prompt",
+            &json!({"prompt_id": "v-1", "prompt": {"1": {"class_type": "UNETLoader", "inputs": {}}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "gpu0 runs in parallel");
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "gpu0 was not blocked by rtx3060 lease"
+        );
+
+        // Prompt on gpu1 waits until lease release, then calls external /unload.
+        let r_bg = router.clone();
+        let waiting =
+            tokio::spawn(async move { post_json(&r_bg, "/prompt", &sr_prompt("sr-2")).await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            m1.prompts.lock().expect("lock").len(),
+            1,
+            "gpu1 prompt still waiting while leased"
+        );
+        let (st, _) = delete_req(&router, &format!("/api/lease/{lease_id}")).await;
+        assert_eq!(st, StatusCode::OK, "lease released");
+        let (st, _) = waiting.await.expect("join");
+        assert_eq!(st, StatusCode::OK, "waiting gpu1 prompt proceeded");
+        assert_eq!(
+            ext_frees.load(Ordering::SeqCst),
+            1,
+            "external free_url called before gpu1 resumed"
+        );
+
+        h0.abort();
+        h1.abort();
+        h_ext.abort();
+    }
+
+    #[tokio::test]
+    async fn lease_status_and_freed_release_skip_redundant_external_free() {
+        let (p0, _m0, h0) = spawn_mock("gpu0").await;
+        let (p1, _m1, h1) = spawn_mock("gpu1").await;
+        let (p_ext, ext_frees, h_ext) = spawn_external_free_mock().await;
+        let router = app(Arc::new(RouterState::new(two_gpu_config(p0, p1))));
+        let ext_url = format!("http://127.0.0.1:{p_ext}/unload");
+
+        let (st, bytes) = post_json(
+            &router,
+            "/api/lease",
+            &json!({"gpu_group": "rtx3060", "holder": "irodori-engine", "free_url": ext_url}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "lease granted");
+        let active_id = serde_json::from_slice::<Value>(&bytes).expect("json")["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+
+        let (st, bytes) = call(
+            &router,
+            Request::builder()
+                .uri("/api/router/status")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "status ok");
+        let status_json: Value = serde_json::from_slice(&bytes).expect("status json");
+        assert_eq!(
+            status_json["backends"][1]["gpu_group"], "rtx3060",
+            "group reported"
+        );
+        assert_eq!(
+            status_json["leases"][0]["id"], active_id,
+            "lease listed in status"
+        );
+
+        let (st, bytes) = call(
+            &router,
+            Request::builder()
+                .uri("/api/leases")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "leases endpoint ok");
+        let list_json: Value = serde_json::from_slice(&bytes).expect("leases json");
+        assert_eq!(list_json["leases"][0]["id"], active_id, "lease listed");
+
+        let (st, _) = delete_req(&router, &format!("/api/lease/{active_id}?freed=true")).await;
+        assert_eq!(st, StatusCode::OK, "released with freed=true");
+
+        let (st, _) = post_json(
+            &router,
+            "/prompt",
+            &json!({"prompt_id": "sr-3", "prompt": {"1": {"class_type": "UpscaleModelLoader", "inputs": {}}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "gpu1 prompt ok");
+        assert_eq!(
+            ext_frees.load(Ordering::SeqCst),
+            0,
+            "freed=true skipped redundant external free_url"
+        );
+
+        h0.abort();
+        h1.abort();
+        h_ext.abort();
+    }
+
+    #[tokio::test]
+    async fn same_gpu_group_backends_free_each_other_and_expired_lease_recovers() {
+        let (p_a, m_a, h_a) = spawn_mock("gpu1a").await;
+        let (p_b, m_b, h_b) = spawn_mock("gpu1b").await;
+        let (p_ext, ext_frees, h_ext) = spawn_external_free_mock().await;
+
+        let cfg = config::parse(&format!(
+            r"
+backends:
+  - id: gpu1a
+    url: http://127.0.0.1:{p_a}
+    gpu_group: rtx3060
+    manage_models: false
+    free_after_job: false
+  - id: gpu1b
+    url: http://127.0.0.1:{p_b}
+    gpu_group: rtx3060
+    manage_models: false
+    free_after_job: false
+routes:
+  - name: route-b
+    class_types: [SpecialNodeB]
+    backend: gpu1b
+default_backend: gpu1a
+"
+        ))
+        .expect("config");
+        let router = app(Arc::new(RouterState::new(cfg)));
+        let ext_url = format!("http://127.0.0.1:{p_ext}/unload");
+
+        // Switching from gpu1a to gpu1b within the same gpu_group frees gpu1a.
+        let (st, _) = post_json(
+            &router,
+            "/prompt",
+            &json!({"prompt_id": "a-1", "prompt": {"1": {"class_type": "NodeA", "inputs": {}}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "gpu1a prompt ok");
+        let (st, _) = post_json(
+            &router,
+            "/prompt",
+            &json!({"prompt_id": "b-1", "prompt": {"1": {"class_type": "SpecialNodeB", "inputs": {}}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "gpu1b prompt ok");
+        assert!(
+            m_a.frees.load(Ordering::SeqCst) >= 1,
+            "gpu1a freed when gpu1b took over rtx3060"
+        );
+        assert_eq!(m_b.frees.load(Ordering::SeqCst), 0, "gpu1b just ran");
+
+        // A 1-second lease that is never released expires and triggers external free_url on next prompt.
+        let (st, _) = post_json(
+            &router,
+            "/api/lease",
+            &json!({
+                "gpu_group": "rtx3060",
+                "holder": "crashed-worker",
+                "ttl_secs": 1,
+                "free_url": ext_url,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "short lease granted");
+        assert!(
+            m_b.frees.load(Ordering::SeqCst) >= 1,
+            "gpu1b freed before short lease"
+        );
+
+        let (st, _) = post_json(
+            &router,
+            "/prompt",
+            &json!({"prompt_id": "a-2", "prompt": {"1": {"class_type": "NodeA", "inputs": {}}}}),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "prompt succeeded after lease TTL expired"
+        );
+        assert_eq!(
+            ext_frees.load(Ordering::SeqCst),
+            1,
+            "expired lease free_url called on recovery"
+        );
+
+        h_a.abort();
+        h_b.abort();
+        h_ext.abort();
     }
 }

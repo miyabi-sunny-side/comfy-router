@@ -10,11 +10,13 @@ Clients such as `video-desk` or any standard ComfyUI API caller talk to `comfy-r
 - **Declarative YAML routing**: match workflows by node `class_type` and/or case-insensitive substrings in node `inputs` (first match wins, falling back to `default_backend`).
 - **Per-backend parallelism & memory control**:
   - Backends submit and run independently in parallel.
+  - `gpu_group` groups backends sharing one physical GPU so backend switches and external leases free the previous holder first.
   - `manage_models: true` tracks the loaded model signature per backend and calls `POST /free` on that backend only when its model changes.
   - `free_after_job: true` automatically calls `POST /free` once a secondary backend finishes its prompt and becomes idle.
-  - `min_free_ram_gb` guards against OOM on swapless hosts by waiting for available host RAM before dispatching to a secondary backend.
+  - `min_free_ram_gb` guards against OOM on swapless hosts by waiting for available host RAM before dispatching to a secondary backend or granting a lease.
   - `receive_uploads: false` avoids duplicate writes when two local ComfyUI processes share `--input-directory`.
-- **Observability**: `GET /healthz`, `GET /api/health`, and `GET /api/router/status`.
+- **External GPU group leases**: `POST /api/lease`, `POST /api/lease/{id}/renew`, `DELETE /api/lease/{id}[?freed=true]`, and `GET /api/leases` coordinate non-ComfyUI inference engines sharing a GPU group, with TTL auto-expiry and optional `free_url` callbacks.
+- **Observability**: `GET /healthz`, `GET /api/health`, `GET /api/router/status`, and `GET /api/leases`.
 
 ## Configuration (`router.yaml`)
 
@@ -22,11 +24,13 @@ Clients such as `video-desk` or any standard ComfyUI API caller talk to `comfy-r
 backends:
   - id: gpu0
     url: http://127.0.0.1:8188
+    gpu_group: rtx5060ti
     manage_models: true
     free_after_job: false
     receive_uploads: true
   - id: gpu1
     url: http://127.0.0.1:8189
+    gpu_group: rtx3060
     manage_models: true
     free_after_job: true
     receive_uploads: false
